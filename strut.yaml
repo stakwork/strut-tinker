@@ -1,0 +1,10 @@
+package: stadeum/tinker
+version: 0.1.0
+description: Train a model on Tinker from an experiment's dataset, and get back a model you can run.
+requires:
+  # The org's own Tinker key. Training and serving the trained model are
+  # billed to it.
+  secrets: [TINKER_API_KEY]
+  # The trainer is a Python script run with `uv run` (its dependencies
+  # pinned in its header, installed on the first run).
+  binaries: [uv]

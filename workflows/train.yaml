@@ -1,0 +1,322 @@
+description: Train a model on Tinker from an experiment's dataset (LoRA), and answer the model's name to run it by.
+# The person's story: an experiment kept its model calls (`record`), a
+# dataset was built from the samples that passed, and this trains a base
+# model on it with the org's own Tinker key. Its `split: train` lines are
+# trained; its `split: test` lines give the held-out loss, before and after.
+# The weights are saved and the training session closed (Tinker serves a
+# checkpoint only once its session is closed). The answer's `model` is the
+# name strut runs the trained model by, through its `tinker` provider: an
+# arm's `params.model` in the next experiment, or a workflow's.
+#
+# Output: { model, checkpoint, heldOutLoss: { before, after }, trainLoss,
+#           steps, conversations, datums, tokens, leftOut, ... }
+#         with `dryRun`, the counts alone, and no call to Tinker.
+input:
+  trial: { type: string, description: "The experiment whose dataset to train on" }
+  holdOut: { type: number, required: false, description: "Whole samples held out for the held-out loss; absent: as the dataset was last built" }
+  name: { type: string, default: "", description: "A name for the trained weights" }
+  dryRun: { type: boolean, default: false, description: "Count what would be trained, with no call to Tinker" }
+params:
+  # The base model, as Tinker names it for training.
+  model: thinkingmachines/Inkling-2-Small:peft:262144
+  epochs: 1
+  # Conversations a step; 0 for maxSteps is every step the epochs make.
+  batch: 8
+  maxSteps: 0
+  # 0: tinker_cookbook's LoRA starting point for the model.
+  lr: 0
+  rank: 32
+  # Longest conversation trained, in tokens; 0: the context in the model's name.
+  maxLength: 0
+  seed: 0
+  timeoutMinutes: 240
+steps:
+  # The dataset as it was last built (its arms, cases and held-out
+  # samples, the same ones each build), unless the run says how many to
+  # hold out; built again and written into this run's folder.
+  - id: experiment
+    type: knowledge/trials
+    config:
+      trial: "{{ input.trial }}"
+
+  - id: dataset
+    type: knowledge/dataset
+    config:
+      trial: "{{ input.trial }}"
+      arms: "{{ experiment.dataset?.arms }}"
+      cases: "{{ experiment.dataset?.cases }}"
+      holdOut: "{{ input.holdOut ?? experiment.dataset?.holdOut ?? 0 }}"
+      into: dataset.jsonl
+
+  - id: train
+    type: exec
+    config:
+      cmd: uv
+      args: [run, --quiet]
+      scriptFile: train.py
+      secretsEnv: [TINKER_API_KEY]
+      parseJson: true
+      timeoutMs: "{{ params.timeoutMinutes * 60000 }}"
+      stdin:
+        data: "{{ dataset.file.path }}"
+        model: "{{ params.model }}"
+        name: "{{ input.name || input.trial }}"
+        epochs: "{{ params.epochs }}"
+        batch: "{{ params.batch }}"
+        maxSteps: "{{ params.maxSteps }}"
+        lr: "{{ params.lr }}"
+        rank: "{{ params.rank }}"
+        maxLength: "{{ params.maxLength }}"
+        seed: "{{ params.seed }}"
+        dryRun: "{{ input.dryRun }}"
+      script: |
+        # /// script
+        # requires-python = ">=3.12,<3.14"
+        # dependencies = ["tinker==0.43.0", "tinker-cookbook==0.9.0"]
+        #
+        # # The CPU build of torch: the trainer only builds tensors, and the CUDA
+        # # build's libraries are gigabytes on Linux.
+        # [[tool.uv.index]]
+        # name = "pytorch-cpu"
+        # url = "https://download.pytorch.org/whl/cpu"
+        # explicit = true
+        #
+        # [tool.uv.sources]
+        # torch = { index = "pytorch-cpu" }
+        # ///
+        """Fine-tune a model on Tinker from a strut dataset (LoRA SFT).
+
+        Settings come as one JSON object on stdin; the result is one JSON object on
+        stdout, and progress goes to stderr:
+
+            echo '{"data": "dataset.jsonl", "dryRun": true}' | uv run train.py
+
+        The dataset is strut's (`GET /trials/:id/dataset`): one conversation a line,
+        the system prompt and tools apart, each assistant message marked
+        `trainable`, each line `split: train` or `split: test`. Training reads the
+        train lines and the held-out loss the test lines, before and after.
+
+        Each conversation is rendered with the base model's own renderer, the
+        system prompt and the tool definitions first. Only trainable assistant
+        messages carry loss. A conversation longer than `maxLength` (by default the
+        context in the model's name) is left out and counted, never cut: its
+        trained turns are at the end.
+
+        At the end it saves the weights, closes the training session at once
+        (Tinker serves a checkpoint only once its session is closed) and answers the
+        model name strut runs it by.
+
+        `dryRun` renders everything and answers the counts, with no call to Tinker.
+        """
+
+        from __future__ import annotations
+
+        import json
+        import math
+        import random
+        import re
+        import sys
+        import time
+        import warnings
+        from collections import Counter
+
+        DEFAULTS = {
+            "data": "dataset.jsonl",
+            "model": "thinkingmachines/Inkling-2-Small:peft:262144",
+            "name": None,
+            "maxLength": None,
+            "epochs": 1,
+            "batch": 8,
+            "maxSteps": None,
+            "lr": None,
+            "rank": 32,
+            "seed": 0,
+            "dryRun": False,
+        }
+
+
+        STARTED = time.monotonic()
+
+
+        def log(*parts: object) -> None:
+            print(f"[{time.monotonic() - STARTED:6.1f}s]", *parts, file=sys.stderr, flush=True)
+
+
+        def base_of(model: str) -> str:
+            """The model's name without Tinker's `:peft:<context>[:serving]` suffix."""
+            return re.sub(r":peft:.*$", "", model)
+
+
+        def context_of(model: str) -> int:
+            """The context in the model's name (`:peft:262144`), else 32,768."""
+            m = re.search(r":peft:(\d+)", model)
+            return int(m.group(1)) if m else 32768
+
+
+        def serving_of(model: str) -> str:
+            """Tinker Serving's name for the same base model, as strut's `tinker` provider takes it."""
+            if model.endswith(":serving"):
+                return model
+            return f"{model}:serving" if ":peft:" in model else f"{model}:peft:262144:serving"
+
+
+        def weights_name(name: str | None) -> str:
+            clean = re.sub(r"[^A-Za-z0-9_.-]+", "-", name or "").strip("-.")
+            return clean[:64] or f"strut-sft-{time.strftime('%Y%m%d-%H%M%S')}"
+
+
+        def number(x: float) -> float | None:
+            return None if x is None or math.isnan(x) else round(x, 6)
+
+
+        def main() -> None:
+            out, sys.stdout = sys.stdout, sys.stderr  # stdout is the answer alone
+            raw = sys.stdin.read().strip()
+            given = json.loads(raw) if raw else {}
+            unknown = sorted(set(given) - set(DEFAULTS))
+            if unknown:
+                raise SystemExit(f"unknown settings: {', '.join(unknown)}")
+            s = {**DEFAULTS, **{k: v for k, v in given.items() if v is not None}}
+            model = s["model"]
+            max_length = int(s["maxLength"] or context_of(model))
+            name = weights_name(s["name"])
+
+            # The cookbook is pinned: its notes about the next version are noise here.
+            warnings.filterwarnings("ignore", category=DeprecationWarning)
+            from tinker_cookbook import hyperparam_utils, model_info, renderers
+            from tinker_cookbook.renderers import TrainOnWhat
+            from tinker_cookbook.supervised.common import compute_mean_nll, datum_from_model_input_weights
+            from tinker_cookbook.tokenizer_utils import get_tokenizer
+
+            rows = [json.loads(line) for line in open(s["data"]) if line.strip()]
+            base = base_of(model)
+            log(f"{len(rows)} conversations read; loading {base}'s tokenizer")
+            tokenizer = get_tokenizer(base)
+            renderer = renderers.get_renderer(model_info.get_recommended_renderer_name(base), tokenizer)
+
+            def render(rows: list[dict]):
+                datums, too_long = [], []
+                tokens = trained = 0
+                for row in rows:
+                    msgs = renderer.create_conversation_prefix_with_tools(row["tools"], row["system"]) + row["messages"]
+                    examples = renderer.build_supervised_examples(msgs, TrainOnWhat.CUSTOMIZED)
+                    longest = max((len(w) for _, w in examples), default=0)
+                    if longest > max_length:
+                        too_long.append({"case": row.get("case"), "sample": row.get("sample"), "tokens": longest})
+                        continue
+                    for model_input, weights in examples:
+                        datums.append((row, datum_from_model_input_weights(model_input, weights, max_length)))
+                        tokens += len(weights)
+                        trained += int(weights.sum())
+                return datums, too_long, tokens, trained
+
+            train_rows = [r for r in rows if r.get("split", "train") == "train"]
+            test_rows = [r for r in rows if r.get("split") == "test"]
+            train, train_long, tokens, trained = render(train_rows)
+            tests, test_long, test_tokens, _ = render(test_rows)
+            lr = float(s["lr"] or hyperparam_utils.get_lr(model))
+            batch = max(1, int(s["batch"]))
+            per_epoch = -(-len(train) // batch)
+            steps = per_epoch * int(s["epochs"])
+            if s["maxSteps"]:
+                steps = min(steps, int(s["maxSteps"]))
+
+            answer: dict = {
+                "dryRun": bool(s["dryRun"]),
+                "base": base,
+                "renderer": renderer.__class__.__name__,
+                "conversations": {"train": len(train_rows), "test": len(test_rows)},
+                "datums": {"train": len(train), "test": len(tests)},
+                "tokens": {"train": tokens, "trained": trained, "test": test_tokens},
+                "leftOut": {"maxLength": max_length, "conversations": train_long + test_long},
+                "byCase": dict(Counter(r.get("case") for r, _ in train).most_common()),
+                "steps": steps,
+                "batch": batch,
+                "lr": lr,
+                "rank": int(s["rank"]),
+            }
+            log(f"rendered {len(rows)} conversations ({len(train_rows)} train, {len(test_rows)} test), base {base}, renderer {answer['renderer']}")
+            log(f"train: {len(train)} datums, {tokens:,} tokens, {trained:,} trained; test: {len(tests)} datums, {test_tokens:,} tokens")
+            if train_long or test_long:
+                log(f"left out as longer than {max_length:,} tokens: {len(train_long) + len(test_long)}")
+            log(f"steps: {steps} of batch {batch}, lr {lr:.2e}, rank {s['rank']}")
+            if s["dryRun"]:
+                out.write(json.dumps(answer) + "\n")
+                return
+            if not train:
+                raise SystemExit("nothing to train: no train conversation fits (see leftOut)")
+
+            import tinker
+            from tinker import types
+
+            def nll(client, datums) -> float:
+                if not datums:
+                    return float("nan")
+                r = client.forward(datums, "cross_entropy").result()
+                return compute_mean_nll([o["logprobs"] for o in r.loss_fn_outputs], [d.loss_fn_inputs["weights"] for d in datums])
+
+            service = tinker.ServiceClient()
+            status = "errored"
+            try:
+                client = service.create_lora_training_client(base_model=model, rank=int(s["rank"]), seed=int(s["seed"]), user_metadata={"name": name})
+                client = client.result() if hasattr(client, "result") else client
+                datums = [d for _, d in train]
+                test_datums = [d for _, d in tests]
+                before = nll(client, test_datums)
+                log(f"held-out loss before: {before:.4f}")
+                losses: list[float] = []
+                step = 0
+                for epoch in range(int(s["epochs"])):
+                    random.Random(int(s["seed"]) + epoch).shuffle(datums)
+                    for i in range(0, len(datums), batch):
+                        if step >= steps:
+                            break
+                        part = datums[i : i + batch]
+                        fb = client.forward_backward(part, "cross_entropy")
+                        opt = client.optim_step(types.AdamParams(learning_rate=lr))
+                        r = fb.result()
+                        opt.result()
+                        step += 1
+                        loss = compute_mean_nll([o["logprobs"] for o in r.loss_fn_outputs], [d.loss_fn_inputs["weights"] for d in part])
+                        losses.append(number(loss))
+                        log(f"epoch {epoch + 1} step {step}/{steps}: train loss {loss:.4f}")
+                after = nll(client, test_datums)
+                log(f"held-out loss after: {after:.4f} (before {before:.4f})")
+                path = client.save_weights_for_sampler(name=name).result().path
+                status = "success"
+                log(f"saved: {path}")
+                answer.update(
+                    {
+                        "steps": step,
+                        "trainLoss": losses,
+                        "heldOutLoss": {"before": number(before), "after": number(after)},
+                        "checkpoint": path,
+                        "model": f"tinker/{serving_of(model)};{path}",
+                    }
+                )
+            finally:
+                # Tinker serves the checkpoint only once its training session is closed.
+                service.close(status).result()
+            out.write(json.dumps(answer) + "\n")
+
+
+        if __name__ == "__main__":
+            main()
+
+  - id: out
+    type: pack
+    config:
+      model: "{{ train.json.model }}"
+      checkpoint: "{{ train.json.checkpoint }}"
+      heldOutLoss: "{{ train.json.heldOutLoss }}"
+      trainLoss: "{{ train.json.trainLoss }}"
+      steps: "{{ train.json.steps }}"
+      dryRun: "{{ train.json.dryRun }}"
+      base: "{{ train.json.base }}"
+      conversations: "{{ train.json.conversations }}"
+      datums: "{{ train.json.datums }}"
+      tokens: "{{ train.json.tokens }}"
+      leftOut: "{{ train.json.leftOut }}"
+      batch: "{{ train.json.batch }}"
+      lr: "{{ train.json.lr }}"
+      rank: "{{ train.json.rank }}"

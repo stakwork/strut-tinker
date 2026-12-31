@@ -1,0 +1,65 @@
+name: checks
+
+# Every PR and every push to main: the package read by strut's own reader and
+# its `train` workflow run by strut's runner, from a checkout of
+# stakwork/strut (main unless a manual run names another ref), on two
+# made-up conversations (package.test.ts). Strut is installed as its own CI
+# installs it (stakwork/strut .github/workflows/tests.yml). The dry run needs
+# uv; nothing reaches Tinker and no key is read.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      strut:
+        description: "The stakwork/strut ref to test against"
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tinker
+
+      - uses: actions/checkout@v4
+        with:
+          repository: stakwork/strut
+          ref: ${{ inputs.strut || 'main' }}
+          path: strut
+
+      # The Node strut asks for: its own .nvmrc, read from its checkout, so a
+      # bump in strut moves this check with it.
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: strut/.nvmrc
+          cache: yarn
+          cache-dependency-path: |
+            strut/yarn.lock
+            strut/kit/yarn.lock
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install strut
+        working-directory: strut
+        run: |
+          yarn install --frozen-lockfile --ignore-scripts
+          yarn --cwd kit install --frozen-lockfile --ignore-scripts
+          echo "strut $(git rev-parse --short HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test the package on strut
+        working-directory: tinker
+        env:
+          STRUT_DIR: ${{ github.workspace }}/strut
+        run: npm test
