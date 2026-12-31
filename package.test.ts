@@ -13,6 +13,7 @@
  * - With `STRUT_TINKER_LIVE=1` and a real `TINKER_API_KEY` in the
  *   environment, it also trains one step on Tinker (a few hundred tokens),
  *   and asks the trained model one question through strut's `llm` step.
+ *   Tinker deletes its weights an hour later (`keepHours`).
  *
  *   STRUT_DIR=../strut npm test
  */
@@ -147,7 +148,7 @@ describe("stadeum/tinker", () => {
   });
 
   it("live: trains one step on Tinker, closes the session, and the model it answers runs in strut", { skip: !LIVE && "set STRUT_TINKER_LIVE=1 and TINKER_API_KEY", timeout: 900_000 }, async () => {
-    const r = await train({ trials: ["t1"], holdOut: 1, name: "strut-tinker-test" }, { params: { batch: 1, maxSteps: 1 }, key: process.env["TINKER_API_KEY"] });
+    const r = await train({ trials: ["t1"], holdOut: 1, name: "strut-tinker-test" }, { params: { batch: 1, maxSteps: 1, keepHours: 1 }, key: process.env["TINKER_API_KEY"] });
     assert.equal(r.status, "success", JSON.stringify((r as { error?: unknown }).error));
     const out = r.output as Record<string, any>;
     assert.equal(out["steps"], 1);

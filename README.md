@@ -52,6 +52,7 @@ default), `name` (of the weights; the first trial's id by default),
 | `rank` | 32 | LoRA rank |
 | `maxLength` | 0 | the longest conversation trained, in tokens; 0 is the context in the model's name (262,144). A longer one is left out and counted, never cut |
 | `seed` | 0 | |
+| `keepHours` | 0 | hours Tinker keeps the trained weights; 0 keeps them until deleted. Each checkpoint of Inkling 2 Small is about 17 GB of the org's checkpoint storage |
 | `timeoutMinutes` | 240 | |
 
 The answer: `{ model, checkpoint, heldOutLoss: { before, after }, trainLoss,
@@ -70,7 +71,10 @@ conversation is rendered with the base model's own renderer (Inkling's is
 messages the dataset marks `trainable` carry loss.
 
 What a job's budget does not cover: the budget caps model calls, and
-Tinker bills training to the key. A trained model has no price at the
+Tinker bills training to the key. Each trained checkpoint is kept in the
+org's checkpoint storage, about 17 GB for Inkling 2 Small. Tinker's free
+storage holds only a few: past it, training is refused until checkpoints
+are deleted or the org pays for storage. A trained model has no price at the
 gateway, so its calls count as $0 against budgets.
 
 ## On a Stadeum box

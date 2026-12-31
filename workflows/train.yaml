@@ -31,6 +31,9 @@ params:
   # Longest conversation trained, in tokens; 0: the context in the model's name.
   maxLength: 0
   seed: 0
+  # Hours Tinker keeps the trained weights (about 17 GB each, of the org's
+  # checkpoint storage); 0 keeps them until they are deleted.
+  keepHours: 0
   timeoutMinutes: 240
 steps:
   # Each experiment's dataset, built and written into this run's folder.
@@ -68,6 +71,7 @@ steps:
         rank: "{{ params.rank }}"
         maxLength: "{{ params.maxLength }}"
         seed: "{{ params.seed }}"
+        keepHours: "{{ params.keepHours }}"
         dryRun: "{{ input.dryRun }}"
       script: |
         # /// script
@@ -132,6 +136,7 @@ steps:
             "lr": None,
             "rank": 32,
             "seed": 0,
+            "keepHours": 0,
             "dryRun": False,
         }
 
@@ -285,7 +290,9 @@ steps:
                         log(f"epoch {epoch + 1} step {step}/{steps}: train loss {loss:.4f}")
                 after = nll(client, test_datums)
                 log(f"held-out loss after: {after:.4f} (before {before:.4f})")
-                path = client.save_weights_for_sampler(name=name).result().path
+                keep = float(s["keepHours"] or 0)
+                ttl = max(3600, round(keep * 3600)) if keep > 0 else None
+                path = client.save_weights_for_sampler(name=name, ttl_seconds=ttl).result().path
                 status = "success"
                 log(f"saved: {path}")
                 answer.update(
