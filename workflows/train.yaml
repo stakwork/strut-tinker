@@ -1,19 +1,21 @@
-description: Train a model on Tinker from an experiment's dataset (LoRA), and answer the model's name to run it by.
-# The person's story: an experiment kept its model calls (`record`), a
-# dataset was built from the samples that passed, and this trains a base
-# model on it with the org's own Tinker key. Its `split: train` lines are
-# trained; its `split: test` lines give the held-out loss, before and after.
-# The weights are saved and the training session closed (Tinker serves a
-# checkpoint only once its session is closed). The answer's `model` is the
-# name strut runs the trained model by, through its `tinker` provider: an
-# arm's `params.model` in the next experiment, or a workflow's.
+description: Train a model on Tinker from experiments' datasets (LoRA), and answer the model's name to run it by.
+# The person's story: experiments kept their model calls (`record`), and
+# this builds each one's dataset from the samples that passed and trains a
+# base model on them together, with the org's own Tinker key. The
+# `split: train` lines are trained; the `split: test` lines (`holdOut`
+# whole samples of each experiment) give the held-out loss, before and
+# after. The weights are saved and the training session closed (Tinker
+# serves a checkpoint only once its session is closed). The answer's
+# `model` is the name strut runs the trained model by, through its `tinker`
+# provider: an arm's `params.model` in the next experiment, or a workflow's.
 #
 # Output: { model, checkpoint, heldOutLoss: { before, after }, trainLoss,
 #           steps, conversations, datums, tokens, leftOut, ... }
 #         with `dryRun`, the counts alone, and no call to Tinker.
 input:
-  trial: { type: string, description: "The experiment whose dataset to train on" }
-  holdOut: { type: number, required: false, description: "Whole samples held out for the held-out loss; absent: as the dataset was last built" }
+  trials: { type: json, description: "The experiments whose datasets to train on, a list of their ids" }
+  holdOut: { type: number, default: 0, description: "Whole samples of each experiment held out for the held-out loss" }
+  arms: { type: json, required: false, description: "Only these arms' samples; every arm when absent" }
   name: { type: string, default: "", description: "A name for the trained weights" }
   dryRun: { type: boolean, default: false, description: "Count what would be trained, with no call to Tinker" }
 params:
@@ -29,24 +31,25 @@ params:
   # Longest conversation trained, in tokens; 0: the context in the model's name.
   maxLength: 0
   seed: 0
+  # Hours Tinker keeps the trained weights (about 17 GB each, of the org's
+  # checkpoint storage); 0 keeps them until they are deleted.
+  keepHours: 0
   timeoutMinutes: 240
 steps:
-  # The dataset as it was last built (its arms, cases and held-out
-  # samples, the same ones each build), unless the run says how many to
-  # hold out; built again and written into this run's folder.
-  - id: experiment
-    type: knowledge/trials
+  # Each experiment's dataset, built and written into this run's folder.
+  # The held-out samples are the same ones each build of an experiment.
+  - id: datasets
+    type: foreach
     config:
-      trial: "{{ input.trial }}"
-
-  - id: dataset
-    type: knowledge/dataset
-    config:
-      trial: "{{ input.trial }}"
-      arms: "{{ experiment.dataset?.arms }}"
-      cases: "{{ experiment.dataset?.cases }}"
-      holdOut: "{{ input.holdOut ?? experiment.dataset?.holdOut ?? 0 }}"
-      into: dataset.jsonl
+      items: "{{ input.trials }}"
+      body:
+        id: dataset
+        type: knowledge/dataset
+        config:
+          trial: "{{ $current }}"
+          arms: "{{ input.arms }}"
+          holdOut: "{{ input.holdOut }}"
+          into: "datasets/{{ $index }}.jsonl"
 
   - id: train
     type: exec
@@ -58,9 +61,9 @@ steps:
       parseJson: true
       timeoutMs: "{{ params.timeoutMinutes * 60000 }}"
       stdin:
-        data: "{{ dataset.file.path }}"
+        data: "{{ datasets.map(d => d.file.path) }}"
         model: "{{ params.model }}"
-        name: "{{ input.name || input.trial }}"
+        name: "{{ input.name || input.trials[0] }}"
         epochs: "{{ params.epochs }}"
         batch: "{{ params.batch }}"
         maxSteps: "{{ params.maxSteps }}"
@@ -68,6 +71,7 @@ steps:
         rank: "{{ params.rank }}"
         maxLength: "{{ params.maxLength }}"
         seed: "{{ params.seed }}"
+        keepHours: "{{ params.keepHours }}"
         dryRun: "{{ input.dryRun }}"
       script: |
         # /// script
@@ -91,7 +95,8 @@ steps:
 
             echo '{"data": "dataset.jsonl", "dryRun": true}' | uv run train.py
 
-        The dataset is strut's (`GET /trials/:id/dataset`): one conversation a line,
+        `data` is a dataset file, or a list of them read as one. A dataset is
+        strut's (`GET /trials/:id/dataset`): one conversation a line,
         the system prompt and tools apart, each assistant message marked
         `trainable`, each line `split: train` or `split: test`. Training reads the
         train lines and the held-out loss the test lines, before and after.
@@ -131,6 +136,7 @@ steps:
             "lr": None,
             "rank": 32,
             "seed": 0,
+            "keepHours": 0,
             "dryRun": False,
         }
 
@@ -188,7 +194,9 @@ steps:
             from tinker_cookbook.supervised.common import compute_mean_nll, datum_from_model_input_weights
             from tinker_cookbook.tokenizer_utils import get_tokenizer
 
-            rows = [json.loads(line) for line in open(s["data"]) if line.strip()]
+            # One dataset file, or several (an experiment's each), read as one.
+            paths = s["data"] if isinstance(s["data"], list) else [s["data"]]
+            rows = [json.loads(line) for path in paths for line in open(path) if line.strip()]
             base = base_of(model)
             log(f"{len(rows)} conversations read; loading {base}'s tokenizer")
             tokenizer = get_tokenizer(base)
@@ -282,7 +290,9 @@ steps:
                         log(f"epoch {epoch + 1} step {step}/{steps}: train loss {loss:.4f}")
                 after = nll(client, test_datums)
                 log(f"held-out loss after: {after:.4f} (before {before:.4f})")
-                path = client.save_weights_for_sampler(name=name).result().path
+                keep = float(s["keepHours"] or 0)
+                ttl = max(3600, round(keep * 3600)) if keep > 0 else None
+                path = client.save_weights_for_sampler(name=name, ttl_seconds=ttl).result().path
                 status = "success"
                 log(f"saved: {path}")
                 answer.update(

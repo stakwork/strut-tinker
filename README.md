@@ -1,27 +1,26 @@
 # stadeum/tinker
 
-Train a model on [Tinker](https://thinkingmachines.ai/tinker/) from a strut
-experiment's dataset, with your own Tinker key, and get back a model strut
+Train a model on [Tinker](https://thinkingmachines.ai/tinker/) from strut
+experiments' datasets, with your own Tinker key, and get back a model strut
 runs.
 
 ## The story
 
 1. **An experiment keeps its model calls.** Start it with `record` (`POST
    /trials { package, branches, n, record: true }`, or the Knowledge app's
-   Experiments), then build its dataset from the samples that passed, with
-   some held out (`POST /trials/:id/dataset { holdOut }`).
+   Experiments). Its dataset is the samples that passed.
 2. **Install this package** and set `TINKER_API_KEY` (the org's own key).
 3. **Train.** Run `stadeum/tinker/train` in a job with a budget:
 
    ```json
    POST /workflows/stadeum%2Ftinker%2Ftrain/run
-   { "job": "<job>", "input": { "trial": "<trial id>", "name": "first", "dryRun": true } }
+   { "job": "<job>", "input": { "trials": ["<trial id>"], "holdOut": 2, "name": "first", "dryRun": true } }
    ```
 
    `dryRun` counts what would be trained and calls nothing at Tinker. Without
-   it, the dataset's `split: train` lines are trained and its `split: test`
-   lines give the held-out loss, before and after. The weights are saved and
-   the training session closed.
+   it, each experiment's dataset is built, and all of them trained together;
+   `holdOut` whole samples of each give the held-out loss, before and after.
+   The weights are saved and the training session closed.
 4. **Use it.** The answer's `model` is the trained model's name in strut, in
    the `tinker` provider's form:
 
@@ -35,9 +34,11 @@ runs.
 
 ## Settings
 
-`input`: `trial` (whose dataset), `holdOut` (whole samples held out;
-absent, as the dataset was last built), `name` (of the weights; the trial's
-id by default), `dryRun`.
+`input`: `trials` (the experiments whose datasets to train on, a list of
+ids), `holdOut` (whole samples of each experiment held out, the same ones
+each build; 0 by default), `arms` (only these arms' samples; every arm by
+default), `name` (of the weights; the first trial's id by default),
+`dryRun`.
 
 `params` (a run's `params` override them):
 
@@ -51,6 +52,7 @@ id by default), `dryRun`.
 | `rank` | 32 | LoRA rank |
 | `maxLength` | 0 | the longest conversation trained, in tokens; 0 is the context in the model's name (262,144). A longer one is left out and counted, never cut |
 | `seed` | 0 | |
+| `keepHours` | 0 | hours Tinker keeps the trained weights; 0 keeps them until deleted. Each checkpoint of Inkling 2 Small is about 17 GB of the org's checkpoint storage |
 | `timeoutMinutes` | 240 | |
 
 The answer: `{ model, checkpoint, heldOutLoss: { before, after }, trainLoss,
@@ -61,17 +63,18 @@ steps, conversations, datums, tokens, leftOut, batch, lr, rank }`.
 The trainer is a Python script inside `workflows/train.yaml`, run by
 strut's `exec` step with `uv run`: its header pins `tinker` 0.43.0 and
 `tinker-cookbook` 0.9.0 (and the CPU build of torch), which uv installs on
-the first run. Before it, strut's `knowledge/dataset` builds the trial's
-dataset again as it was last built (its arms, cases and held-out samples,
-the same ones each build; `holdOut` in the input changes how many) and
-writes it into the run's folder (`into`). It runs only for an admin's page
+the first run. Before it, strut's `knowledge/dataset` builds each
+experiment's dataset and writes it into the run's folder (`into`). It runs only for an admin's page
 or a job with a budget, never in a trial. Each
 conversation is rendered with the base model's own renderer (Inkling's is
 `tml_v0`), its system prompt and tools first, and only the assistant
 messages the dataset marks `trainable` carry loss.
 
 What a job's budget does not cover: the budget caps model calls, and
-Tinker bills training to the key. A trained model has no price at the
+Tinker bills training to the key. Each trained checkpoint is kept in the
+org's checkpoint storage, about 17 GB for Inkling 2 Small. Tinker's free
+storage holds only a few: past it, training is refused until checkpoints
+are deleted or the org pays for storage. A trained model has no price at the
 gateway, so its calls count as $0 against budgets.
 
 ## On a Stadeum box
