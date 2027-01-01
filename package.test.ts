@@ -31,13 +31,13 @@ const HERE = resolve(".");
 const UV = spawnSync("uv", ["--version"]).status === 0;
 const LIVE = process.env["STRUT_TINKER_LIVE"] === "1" && !!process.env["TINKER_API_KEY"];
 
-/** Made-up conversations in the dataset's format (strut's src/datasets.ts `DatasetLine`), two an experiment. */
+/** Made-up conversations in the dataset's format (strut's src/datasets.ts `DatasetLine`), two an experiment; one answer carries the model's thinking. */
 const LINES = [
   { trial: "t1", sample: "s1", case: "c1", split: "train", question: "What is the capital of France?", answer: "Paris" },
   { trial: "t1", sample: "s2", case: "c2", split: "test", question: "What is the capital of Italy?", answer: "Rome" },
-  { trial: "t2", sample: "s3", case: "c3", split: "train", question: "What is the capital of Spain?", answer: "Madrid" },
+  { trial: "t2", sample: "s3", case: "c3", split: "train", question: "What is the capital of Spain?", answer: "Madrid", thinking: "Spain's capital is Madrid." },
   { trial: "t2", sample: "s4", case: "c4", split: "test", question: "What is the capital of Peru?", answer: "Lima" },
-].map(({ question, answer, ...where }) => ({
+].map(({ question, answer, thinking, ...where }: { question: string; answer: string; thinking?: string; trial: string; sample: string; case: string; split: string }) => ({
   ...where,
   arm: "main",
   run: where.sample,
@@ -47,7 +47,7 @@ const LINES = [
   tools: [{ name: "final_answer", description: "Give the answer.", parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } }],
   messages: [
     { role: "user", content: question },
-    { role: "assistant", content: answer, trainable: true },
+    { role: "assistant", content: answer, ...(thinking ? { reasoning_content: thinking } : {}), trainable: true },
   ],
 }));
 
@@ -130,6 +130,14 @@ describe("stadeum/tinker", () => {
     assert.equal(r.status, "success", JSON.stringify((r as { error?: unknown }).error));
     assert.deepEqual(builds, [{ trial: "t1", arms: ["main"], holdOut: 0 }, { trial: "t2", arms: ["main"], holdOut: 0 }]);
     assert.deepEqual((r.output as Record<string, any>)["conversations"], { train: 4, test: 0 });
+    assert.deepEqual((r.output as Record<string, any>)["thinking"], { messages: 1, of: 4 }, "the one answer with reasoning_content is trained with its thinking");
+  });
+
+  it("trains the model's thinking with its answer, where the answer has any", { skip: !UV && "uv is not on PATH" }, async () => {
+    const plain = (await train({ trials: ["t1"], dryRun: true })).output as Record<string, any>;
+    const thought = (await train({ trials: ["t2"], dryRun: true })).output as Record<string, any>;
+    // Same shape of conversation; t2's first answer has a sentence of thinking before it.
+    assert.ok(thought["tokens"].trained > plain["tokens"].trained + 4, JSON.stringify({ plain: plain["tokens"], thought: thought["tokens"] }));
   });
 
   it("fails on an experiment it cannot build, naming it", async () => {

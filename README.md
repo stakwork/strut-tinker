@@ -68,7 +68,12 @@ experiment's dataset and writes it into the run's folder (`into`). It runs only 
 or a job with a budget, never in a trial. Each
 conversation is rendered with the base model's own renderer (Inkling's is
 `tml_v0`), its system prompt and tools first, and only the assistant
-messages the dataset marks `trainable` carry loss.
+messages the dataset marks `trainable` carry loss. A message's
+`reasoning_content`, the model's thinking as strut recorded it, is rendered
+as the model's thinking before its text and calls, so a thinking model keeps
+thinking. Without it, a dataset teaches the model to act straight after the
+template's "Thinking effort" line, with no thinking at all. The answer's
+`thinking` says how many trainable messages carried it.
 
 What a job's budget does not cover: the budget caps model calls, and
 Tinker bills training to the key. Each trained checkpoint is kept in the

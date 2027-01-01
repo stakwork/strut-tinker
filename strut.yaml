@@ -1,5 +1,5 @@
 package: stadeum/tinker
-version: 0.2.0
+version: 0.3.0
 description: Train a model on Tinker from an experiment's dataset, and get back a model you can run.
 requires:
   # The org's own Tinker key. Training and serving the trained model are

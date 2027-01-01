@@ -103,7 +103,10 @@ steps:
 
         Each conversation is rendered with the base model's own renderer, the
         system prompt and the tool definitions first. Only trainable assistant
-        messages carry loss. A conversation longer than `maxLength` (by default the
+        messages carry loss. An assistant message's `reasoning_content` (the
+        model's thinking, as strut recorded it) is rendered as the model's
+        thinking before its text and calls: a dataset without it trains a
+        thinking model to act without thinking. A conversation longer than `maxLength` (by default the
         context in the model's name) is left out and counted, never cut: its
         trained turns are at the end.
 
@@ -202,11 +205,25 @@ steps:
             tokenizer = get_tokenizer(base)
             renderer = renderers.get_renderer(model_info.get_recommended_renderer_name(base), tokenizer)
 
+            def with_thinking(m: dict) -> dict:
+                """An assistant message's `reasoning_content` as the renderer's thinking part, before its text."""
+                out = {k: v for k, v in m.items() if k != "reasoning_content"}
+                thinking = m.get("reasoning_content")
+                if m.get("role") == "assistant" and thinking:
+                    out["content"] = [{"type": "thinking", "thinking": thinking}] + ([{"type": "text", "text": m["content"]}] if m.get("content") else [])
+                return out
+
+            thought = Counter()
+
             def render(rows: list[dict]):
                 datums, too_long = [], []
                 tokens = trained = 0
                 for row in rows:
-                    msgs = renderer.create_conversation_prefix_with_tools(row["tools"], row["system"]) + row["messages"]
+                    for m in row["messages"]:
+                        if m.get("role") == "assistant" and m.get("trainable"):
+                            thought["trainable"] += 1
+                            thought["thinking"] += bool(m.get("reasoning_content"))
+                    msgs = renderer.create_conversation_prefix_with_tools(row["tools"], row["system"]) + [with_thinking(m) for m in row["messages"]]
                     examples = renderer.build_supervised_examples(msgs, TrainOnWhat.CUSTOMIZED)
                     longest = max((len(w) for _, w in examples), default=0)
                     if longest > max_length:
@@ -236,6 +253,8 @@ steps:
                 "conversations": {"train": len(train_rows), "test": len(test_rows)},
                 "datums": {"train": len(train), "test": len(tests)},
                 "tokens": {"train": tokens, "trained": trained, "test": test_tokens},
+                # Trainable assistant messages, and how many carry the model's thinking.
+                "thinking": {"messages": thought["thinking"], "of": thought["trainable"]},
                 "leftOut": {"maxLength": max_length, "conversations": train_long + test_long},
                 "byCase": dict(Counter(r.get("case") for r, _ in train).most_common()),
                 "steps": steps,
@@ -326,6 +345,7 @@ steps:
       conversations: "{{ train.json.conversations }}"
       datums: "{{ train.json.datums }}"
       tokens: "{{ train.json.tokens }}"
+      thinking: "{{ train.json.thinking }}"
       leftOut: "{{ train.json.leftOut }}"
       batch: "{{ train.json.batch }}"
       lr: "{{ train.json.lr }}"
